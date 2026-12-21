@@ -251,8 +251,8 @@ mod tests {
     use super::*;
     use crate::{
         test_utils::all_approx_equal,
-        types::buffers::NoiseBuffer,
-        types::{BlockSize, FilterWeights, WindowSize},
+        types::buffers::NoiseWindowView,
+        types::{FilterWeights, WindowSize},
     };
 
     #[test]
@@ -273,13 +273,9 @@ mod tests {
         let p = InverseCorrMatrix {
             inner: vec![1.0, 0.0, 0.0, 1.0].into_boxed_slice(),
         };
-        let x_n = NoiseBuffer::from_slice(
-            &[1.0, 2.0],
-            WindowSize::new(2).unwrap(),
-            BlockSize::new(1).unwrap(),
-        );
+        let x_n = [2.0, 1.0];
 
-        k.update(&p, &x_n.window(0).unwrap(), 1.0);
+        k.update(&p, &NoiseWindowView::from_chronological(&x_n), 1.0);
 
         let expected = [1.0 / 6.0, 1.0 / 3.0];
 
@@ -294,13 +290,9 @@ mod tests {
         let k = KalmanGain {
             inner: vec![1.0 / 6.0, 1.0 / 3.0].into_boxed_slice(),
         };
-        let x_n = NoiseBuffer::from_slice(
-            &[1.0, 2.0],
-            WindowSize::new(2).unwrap(),
-            BlockSize::new(1).unwrap(),
-        );
+        let x_n = [2.0, 1.0];
 
-        p.update(&k, &x_n.window(0).unwrap(), 1.0);
+        p.update(&k, &NoiseWindowView::from_chronological(&x_n), 1.0);
 
         let expected = InverseCorrMatrix {
             inner: vec![5.0 / 6.0, -1.0 / 3.0, -1.0 / 3.0, 1.0 / 3.0].into_boxed_slice(),
@@ -312,15 +304,14 @@ mod tests {
     #[test]
     fn update_rls_1() {
         let window_size = WindowSize::new(2).unwrap();
-        let block_size = BlockSize::new(1).unwrap();
 
         let mut rls = Rls::new(0.5, 1.0, window_size).unwrap();
         let e_n = 2.0;
-        let x_n = NoiseBuffer::from_slice(&[1.0, -1.0], window_size, block_size);
+        let x_n = [-1.0, 1.0];
         let expected = [0.8, -0.8];
         let mut weights = FilterWeights::new(window_size);
 
-        rls.update_step(&mut weights, e_n, x_n.window(0).unwrap());
+        rls.update_step(&mut weights, e_n, NoiseWindowView::from_chronological(&x_n));
 
         assert!(all_approx_equal(weights.iter(), expected.iter()));
     }
@@ -328,15 +319,14 @@ mod tests {
     #[test]
     fn update_rls_2() {
         let window_size = WindowSize::new(2).unwrap();
-        let block_size = BlockSize::new(1).unwrap();
 
         let mut rls = Rls::new(1.0, 1.0, window_size).unwrap();
         let e_n = 1.0;
-        let x_n = NoiseBuffer::from_slice(&[5.0, 2.0], window_size, block_size);
+        let x_n = [2.0, 5.0];
         let expected = [5.0 / 30.0, 2.0 / 30.0];
         let mut weights = FilterWeights::new(WindowSize::new(2).unwrap());
 
-        rls.update_step(&mut weights, e_n, x_n.window(0).unwrap());
+        rls.update_step(&mut weights, e_n, NoiseWindowView::from_chronological(&x_n));
 
         assert!(all_approx_equal(weights.iter(), expected.iter()));
     }

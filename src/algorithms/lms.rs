@@ -65,21 +65,20 @@ mod tests {
     use super::*;
     use crate::{
         test_utils::all_approx_equal,
-        types::{BlockSize, FilterWeights, WindowSize, buffers::NoiseBuffer},
+        types::{FilterWeights, WindowSize, buffers::NoiseWindowView},
     };
 
     #[test]
     fn update_lms_1() {
         let window_size = WindowSize::new(2).unwrap();
-        let block_size = BlockSize::new(1).unwrap();
 
         let mut lms = Lms::new(0.5, window_size).unwrap();
         let e_n = 2.0;
-        let x_n = NoiseBuffer::from_slice(&[1.0, -1.0], window_size, block_size);
+        let x_n = [-1.0, 1.0];
         let expected = [1.0, -1.0];
         let mut weights = FilterWeights::new(window_size);
 
-        lms.update_step(&mut weights, e_n, x_n.window(0).unwrap());
+        lms.update_step(&mut weights, e_n, NoiseWindowView::from_chronological(&x_n));
 
         assert!(all_approx_equal(weights.iter(), expected.iter()));
     }
@@ -87,15 +86,14 @@ mod tests {
     #[test]
     fn update_lms_2() {
         let window_size = WindowSize::new(2).unwrap();
-        let block_size = BlockSize::new(1).unwrap();
 
         let mut lms = Lms::new(1.0, window_size).unwrap();
         let e_n = 1.0;
-        let x_n = NoiseBuffer::from_slice(&[5.0, 2.0], window_size, block_size);
+        let x_n = [2.0, 5.0];
         let expected = [5.0, 2.0];
         let mut weights = FilterWeights::new(window_size);
 
-        lms.update_step(&mut weights, e_n, x_n.window(0).unwrap());
+        lms.update_step(&mut weights, e_n, NoiseWindowView::from_chronological(&x_n));
 
         assert!(all_approx_equal(weights.iter(), expected.iter()));
     }

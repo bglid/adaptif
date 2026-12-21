@@ -28,10 +28,6 @@ impl<F: Float> InputSignal<F> {
         }
     }
 
-    pub(crate) fn get(&self, n: usize) -> Option<InputSample<F>> {
-        Some(InputSample(*self.samples.get(n)?))
-    }
-
     #[allow(
         clippy::len_without_is_empty,
         reason = "InputSignal can't be empty (see new())"

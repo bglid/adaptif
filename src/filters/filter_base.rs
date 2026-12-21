@@ -1,9 +1,7 @@
-use std::ops::Range;
-
 use crate::algorithms::Algorithm;
 
 use crate::error::{Error, Result};
-use crate::types::buffers::{ErrorBuffer, NoiseBuffer};
+use crate::types::buffers::NoiseWindowView;
 use crate::types::signals::{InputSample, InputSignal, NoiseReference, OutputSample, OutputSignal};
 use crate::types::{BlockSize, FilterWeights, Float, NoiseEstimate};
 
@@ -151,49 +149,169 @@ impl<F: Float, A: Algorithm<F>> FilterBase<F, A> {
     ) -> Result<Vec<F>> {
         check_signal_lengths(input_signal, noise_ref)?;
 
-        let mut noise_buffer = NoiseBuffer::new(&self.weights, self.block_size);
-        let mut error_buffer = ErrorBuffer::new(self.block_size);
-        let mut cleaned_signal = OutputSignal::new(input_signal);
+        let input = input_signal.as_ref();
+        let n_samples = input.len();
+        #[allow(clippy::missing_panics_doc, reason = "checked by check_signal_lengths")]
+        let noise = noise_ref
+            .as_ref()
+            .get(..n_samples)
+            .expect("noise_ref is at least as long as input_signal");
 
-        let n_samples = input_signal.len();
+        let window_size = *self.weights.window_size();
+        let block_size = *self.block_size;
+        let prefix_len = n_samples.min(window_size - 1);
+        let prefix_buf = build_prefix_buffer(noise, window_size);
+        let mut cleaned_signal = OutputSignal::zeroed(n_samples);
 
-        // Processing the whole blocks first and then the remaining samples
-        // allows us to avoid a branch in a hot loop.
-        let remainder = n_samples % *self.block_size;
-        let whole_blocks_end = n_samples - remainder;
-
-        for block_start in (0..whole_blocks_end).step_by(*self.block_size) {
-            let block_end = block_start + *self.block_size;
-
-            process_block(
-                block_start..block_end,
-                &self.weights,
-                input_signal,
-                noise_ref,
-                &mut noise_buffer,
-                &mut error_buffer,
-                &mut cleaned_signal,
+        if block_size == 1 {
+            self.adapt_sample(
+                input,
+                noise,
+                &prefix_buf,
+                prefix_len,
+                window_size,
+                cleaned_signal.as_mut_slice(),
             );
-
-            self.update_weights(&error_buffer, &noise_buffer, self.block_size);
-        }
-
-        // Process remaining samples that don't form a whole block, if there are any
-        if let Ok(block_size) = BlockSize::new(remainder) {
-            process_block(
-                whole_blocks_end..n_samples,
-                &self.weights,
-                input_signal,
-                noise_ref,
-                &mut noise_buffer,
-                &mut error_buffer,
-                &mut cleaned_signal,
+        } else {
+            self.adapt_block(
+                input,
+                noise,
+                &prefix_buf,
+                prefix_len,
+                window_size,
+                block_size,
+                cleaned_signal.as_mut_slice(),
             );
-
-            self.update_weights(&error_buffer, &noise_buffer, block_size);
         }
 
         Ok(cleaned_signal.into())
+    }
+
+    /// Sample-mode adaptation loop (`block_size == 1`).
+    fn adapt_sample(
+        &mut self,
+        input: &[F],
+        noise: &[F],
+        prefix_buf: &[F],
+        prefix_len: usize,
+        window_size: usize,
+        cleaned_signal: &mut [F],
+    ) {
+        for ((out, &d_n), win) in cleaned_signal
+            .iter_mut()
+            .take(prefix_len)
+            .zip(input.iter())
+            .zip(prefix_buf.windows(window_size))
+        {
+            let y = NoiseEstimate(dot_reverse(&self.weights, win));
+            let error = compute_error(InputSample(d_n), y);
+            *out = *error;
+            self.algorithm.update_step(
+                &mut self.weights,
+                *error,
+                NoiseWindowView::from_chronological(win),
+            );
+        }
+
+        if let (Some(out_steady), Some(in_steady)) = (
+            cleaned_signal.get_mut(prefix_len..),
+            input.get(prefix_len..),
+        ) {
+            for ((out, &d_n), win) in out_steady
+                .iter_mut()
+                .zip(in_steady.iter())
+                .zip(noise.windows(window_size))
+            {
+                let y = NoiseEstimate(dot_reverse(&self.weights, win));
+                let error = compute_error(InputSample(d_n), y);
+                *out = *error;
+                self.algorithm.update_step(
+                    &mut self.weights,
+                    *error,
+                    NoiseWindowView::from_chronological(win),
+                );
+            }
+        }
+    }
+
+    /// Block-mode adaptation loop (`block_size > 1`).
+    #[allow(clippy::too_many_arguments, reason = "Internal loop helper")]
+    fn adapt_block(
+        &mut self,
+        input: &[F],
+        noise: &[F],
+        prefix_buf: &[F],
+        prefix_len: usize,
+        window_size: usize,
+        block_size: usize,
+        cleaned_signal: &mut [F],
+    ) {
+        let n_samples = input.len();
+        let pad = window_size - 1;
+        for block_start in (0..n_samples).step_by(block_size) {
+            let block_end = (block_start + block_size).min(n_samples);
+
+            if block_start >= prefix_len {
+                let steady_noise_start = block_start - pad;
+                if let (Some(out_blk), Some(in_blk), Some(noise_blk)) = (
+                    cleaned_signal.get_mut(block_start..block_end),
+                    input.get(block_start..block_end),
+                    noise.get(steady_noise_start..block_end),
+                ) {
+                    for ((out, &d_n), win) in out_blk
+                        .iter_mut()
+                        .zip(in_blk.iter())
+                        .zip(noise_blk.windows(window_size))
+                    {
+                        let y = NoiseEstimate(dot_reverse(&self.weights, win));
+                        let error = compute_error(InputSample(d_n), y);
+                        *out = *error;
+                    }
+                }
+
+                if let (Some(out_blk), Some(noise_blk)) = (
+                    cleaned_signal.get(block_start..block_end),
+                    noise.get(steady_noise_start..block_end),
+                ) {
+                    for (&err, win) in out_blk
+                        .iter()
+                        .rev()
+                        .zip(noise_blk.windows(window_size).rev())
+                    {
+                        self.algorithm.update_step(
+                            &mut self.weights,
+                            err,
+                            NoiseWindowView::from_chronological(win),
+                        );
+                    }
+                }
+            } else {
+                for n in block_start..block_end {
+                    if let (Some(out), Some(&d_n), Some(win)) = (
+                        cleaned_signal.get_mut(n),
+                        input.get(n),
+                        window_for_sample(n, window_size, prefix_buf, noise),
+                    ) {
+                        let y = NoiseEstimate(dot_reverse(&self.weights, win));
+                        let error = compute_error(InputSample(d_n), y);
+                        *out = *error;
+                    }
+                }
+
+                for n in (block_start..block_end).rev() {
+                    if let (Some(&err), Some(win)) = (
+                        cleaned_signal.get(n),
+                        window_for_sample(n, window_size, prefix_buf, noise),
+                    ) {
+                        self.algorithm.update_step(
+                            &mut self.weights,
+                            err,
+                            NoiseWindowView::from_chronological(win),
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// Applies the filter to the input signal without updating its weights.
@@ -211,7 +329,7 @@ impl<F: Float, A: Algorithm<F>> FilterBase<F, A> {
         input_signal: &InputSignal<F>,
         noise_ref: &NoiseReference<F>,
     ) -> Result<Vec<F>> {
-        filter_impl(&self.weights, input_signal, noise_ref, self.block_size)
+        filter_impl(&self.weights, input_signal, noise_ref)
     }
 
     /// Replaces the filter's current weights with the input `Vec`.
@@ -250,32 +368,59 @@ impl<F: Float, A: Algorithm<F>> FilterBase<F, A> {
         // Returning a slice so that FilterWeights doesn't have to part of the public API
         &self.weights
     }
+}
 
-    /// Updates the weights for the current block.
-    fn update_weights(
-        &mut self,
-        errors: &ErrorBuffer<F>,
-        noise_ref: &NoiseBuffer<F>,
-        // This parameter exists so we can call this method even if the final block
-        // has fewer than `error.len()` samples. In that case, `error` contains
-        // elements that overlap with the previous block. `block_size` lets us
-        // process only the new ones.
-        block_size: BlockSize,
-    ) {
-        // take() iterates over min(block_size, errors.len()) elements, so we never take
-        // more elements than the filter's canonical block size (which determines
-        // errors.len()), even if the block_size parameter is higher.
-        for (window_start, window_error) in errors.iter().take(*block_size).copied().enumerate() {
-            #[allow(clippy::missing_panics_doc, reason = "failure independent of fn input")]
-            let current_window = noise_ref.window(window_start).expect(
-                "window() should only fail if window_start >= noise_ref.block_size.
-                error.len() == block_size, so window_start is always < block_size",
-            );
-
-            self.algorithm
-                .update_step(&mut self.weights, window_error, current_window);
-        }
+/// Builds a zero-padded prefix buffer `[0; window_size - 1] ++ noise[..prefix_len]`
+/// so that the first `window_size - 1` causal windows are contiguous slices.
+fn build_prefix_buffer<F>(noise: &[F], window_size: usize) -> Vec<F>
+where
+    F: Float,
+{
+    let pad = window_size - 1;
+    let prefix_len = noise.len().min(pad);
+    if prefix_len == 0 {
+        return Vec::new();
     }
+    let mut buf = Vec::with_capacity(pad + prefix_len);
+    buf.resize(pad, F::zero());
+    if let Some(prefix_noise) = noise.get(..prefix_len) {
+        buf.extend_from_slice(prefix_noise);
+    }
+    buf
+}
+
+/// Returns the contiguous chronological noise window `[x(n - M + 1), ..., x(n)]`
+/// for sample `n`, drawing from `prefix_buf` for `n < M - 1` and `noise` otherwise.
+#[inline]
+fn window_for_sample<'a, F>(
+    n: usize,
+    window_size: usize,
+    prefix_buf: &'a [F],
+    noise: &'a [F],
+) -> Option<&'a [F]>
+where
+    F: Float,
+{
+    let pad = window_size - 1;
+    if n < pad {
+        prefix_buf.get(n..n + window_size)
+    } else {
+        noise.get(n - pad..=n)
+    }
+}
+
+/// Computes the dot product of `weights` with a chronological window in reverse order.
+#[inline]
+fn dot_reverse<F>(weights: &[F], chronological_window: &[F]) -> F
+where
+    F: Float,
+{
+    weights
+        .iter()
+        .copied()
+        .zip(chronological_window.iter().rev().copied())
+        .map(|(w, x)| w * x)
+        .sum()
 }
 
 /// Because of how monomorphization of generics works, the compiler generates a separate
@@ -288,82 +433,52 @@ fn filter_impl<F>(
     weights: &FilterWeights<F>,
     input_signal: &InputSignal<F>,
     noise_ref: &NoiseReference<F>,
-    block_size: BlockSize,
 ) -> Result<Vec<F>>
 where
     F: Float,
 {
     check_signal_lengths(input_signal, noise_ref)?;
 
-    let mut noise_buffer = NoiseBuffer::new(weights, block_size);
-    let mut error_buffer = ErrorBuffer::new(block_size);
-    let mut cleaned_signal = OutputSignal::new(input_signal);
+    let input = input_signal.as_ref();
+    let n_samples = input.len();
+    let noise = noise_ref
+        .as_ref()
+        .get(..n_samples)
+        .expect("noise_ref is at least as long as input_signal");
 
-    let n_samples = input_signal.len();
+    let window_size = *weights.window_size();
+    let prefix_len = n_samples.min(window_size - 1);
+    let prefix_buf = build_prefix_buffer(noise, window_size);
+    let mut cleaned_signal = OutputSignal::zeroed(n_samples);
 
-    for block_start in (0..n_samples).step_by(*block_size) {
-        let block_end = std::cmp::min(block_start + *block_size, n_samples);
+    for ((out, &d_n), win) in cleaned_signal
+        .as_mut_slice()
+        .iter_mut()
+        .take(prefix_len)
+        .zip(input.iter())
+        .zip(prefix_buf.windows(window_size))
+    {
+        let y = NoiseEstimate(dot_reverse(weights, win));
+        let error = compute_error(InputSample(d_n), y);
+        *out = *error;
+    }
 
-        process_block(
-            block_start..block_end,
-            weights,
-            input_signal,
-            noise_ref,
-            &mut noise_buffer,
-            &mut error_buffer,
-            &mut cleaned_signal,
-        );
+    if let (Some(out_steady), Some(in_steady)) = (
+        cleaned_signal.as_mut_slice().get_mut(prefix_len..),
+        input.get(prefix_len..),
+    ) {
+        for ((out, &d_n), win) in out_steady
+            .iter_mut()
+            .zip(in_steady.iter())
+            .zip(noise.windows(window_size))
+        {
+            let y = NoiseEstimate(dot_reverse(weights, win));
+            let error = compute_error(InputSample(d_n), y);
+            *out = *error;
+        }
     }
 
     Ok(cleaned_signal.into())
-}
-
-/// Calculates the error for a block of samples.
-/// Like with `filter_impl()`, this function defined outside of `FilterBase`'s impl
-/// blocks so that it isn't monomorphized.
-///
-/// # Panics
-///
-/// Panics if `range` contains indices that are not within
-/// the bounds of `input_signal` or `noise_ref`.
-fn process_block<F>(
-    range: Range<usize>,
-    weights: &FilterWeights<F>,
-    input_signal: &InputSignal<F>,
-    noise_ref: &NoiseReference<F>,
-    noise_buffer: &mut NoiseBuffer<F>,
-    error_buffer: &mut ErrorBuffer<F>,
-    cleaned_signal: &mut OutputSignal<F>,
-) where
-    F: Float,
-{
-    for n in range {
-        // Note on the `expect()`: This function is only called internally.
-        // If an invalid range is (accidentally) provided by a dev, we don't want pass
-        // it to the public caller or have it silently fail, so we panic instead.
-        let (input_sample, noise_sample) = input_signal
-            .get(n)
-            .zip(noise_ref.get(n))
-            .expect("process_block() called with invalid range");
-
-        noise_buffer.push(noise_sample);
-
-        let current_window = noise_buffer.iter().copied().take(*weights.window_size());
-
-        let noise_estimate = NoiseEstimate(
-            weights
-                .iter()
-                .copied()
-                .zip(current_window)
-                .map(|(w, x)| w * x)
-                .sum(),
-        );
-
-        let error = compute_error(input_sample, noise_estimate);
-
-        error_buffer.push(error);
-        cleaned_signal.push(error);
-    }
 }
 
 fn compute_error<F>(

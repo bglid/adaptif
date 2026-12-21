@@ -1,5 +1,3 @@
-use std::ops::Deref;
-
 use crate::error::{Error, Result};
 use crate::types::Float;
 
@@ -26,10 +24,6 @@ impl<F: Float> NoiseReference<F> {
         }
     }
 
-    pub(crate) fn get(&self, n: usize) -> Option<NoiseSample<F>> {
-        Some(NoiseSample(*self.samples.get(n)?))
-    }
-
     #[allow(
         clippy::len_without_is_empty,
         reason = "NoiseReference can't be empty (see new())"
@@ -46,16 +40,6 @@ impl<F: Float> AsRef<[F]> for NoiseReference<F> {
 impl<F: Float> From<NoiseReference<F>> for Vec<F> {
     fn from(value: NoiseReference<F>) -> Self {
         value.samples
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct NoiseSample<F: Float>(pub F);
-impl<F: Float> Deref for NoiseSample<F> {
-    type Target = F;
-    fn deref(&self) -> &Self::Target {
-        &self.0
     }
 }
 

@@ -2,22 +2,24 @@ use std::ops::Deref;
 
 use crate::types::Float;
 
-use super::InputSignal;
-
 #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct OutputSignal<F: Float> {
     samples: Vec<F>,
 }
 impl<F: Float> OutputSignal<F> {
-    pub fn new(input_signal: &InputSignal<F>) -> Self {
+    pub fn zeroed(len: usize) -> Self {
         OutputSignal {
-            samples: Vec::with_capacity(input_signal.len()),
+            samples: vec![F::zero(); len],
         }
     }
 
-    pub fn push(&mut self, error: OutputSample<F>) {
-        self.samples.push(*error);
+    pub fn as_slice(&self) -> &[F] {
+        &self.samples
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [F] {
+        &mut self.samples
     }
 }
 impl<F: Float> From<OutputSignal<F>> for Vec<F> {

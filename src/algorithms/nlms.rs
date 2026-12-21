@@ -85,22 +85,21 @@ mod tests {
     use super::*;
     use crate::{
         test_utils::all_approx_equal,
-        types::buffers::NoiseBuffer,
-        types::{BlockSize, FilterWeights, WindowSize},
+        types::buffers::NoiseWindowView,
+        types::{FilterWeights, WindowSize},
     };
 
     #[test]
     fn update_nlms_1() {
         let window_size = WindowSize::new(2).unwrap();
-        let block_size = BlockSize::new(1).unwrap();
 
         let mut nlms = Nlms::new(0.5, 1e-8, window_size).unwrap();
         let e_n = 2.0;
-        let x_n = NoiseBuffer::from_slice(&[1.0, -1.0], window_size, block_size);
+        let x_n = [-1.0, 1.0];
         let expected = [1.0 / (2.0 + nlms.eps), -1.0 / (2.0 + nlms.eps)];
         let mut weights = FilterWeights::new(window_size);
 
-        nlms.update_step(&mut weights, e_n, x_n.window(0).unwrap());
+        nlms.update_step(&mut weights, e_n, NoiseWindowView::from_chronological(&x_n));
 
         assert!(all_approx_equal(weights.iter(), expected.iter()));
     }
@@ -108,15 +107,14 @@ mod tests {
     #[test]
     fn update_nlms_2() {
         let window_size = WindowSize::new(2).unwrap();
-        let block_size = BlockSize::new(1).unwrap();
 
         let mut nlms = Nlms::new(1.0, 1e-8, window_size).unwrap();
         let e_n = 1.0;
-        let x_n = NoiseBuffer::from_slice(&[5.0, 2.0], window_size, block_size);
+        let x_n = [2.0, 5.0];
         let expected = [(5.0 / (29.0 + nlms.eps)), (2.0 / (29.0 + nlms.eps))];
         let mut weights = FilterWeights::new(window_size);
 
-        nlms.update_step(&mut weights, e_n, x_n.window(0).unwrap());
+        nlms.update_step(&mut weights, e_n, NoiseWindowView::from_chronological(&x_n));
 
         assert!(all_approx_equal(weights.iter(), expected.iter()));
     }

@@ -1,90 +1,7 @@
-use std::num::NonZero;
-use std::ops::{Deref, DerefMut};
-
-use super::SampleBuffer;
-use crate::types::signals::NoiseSample;
-use crate::types::{BlockSize, FilterWeights, Float, WindowSize};
-
-/// Noise reference buffer for block processing.
-#[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct NoiseBuffer<F: Float> {
-    inner: SampleBuffer<F>,
-    window_size: WindowSize,
-    block_size: BlockSize,
-}
-impl<F: Float> NoiseBuffer<F> {
-    /// Creates a buffer of length `window_size` + `block_size` - 1 for block processing.
-    pub fn new(weights: &FilterWeights<F>, block_size: BlockSize) -> Self {
-        let window_size = weights.window_size();
-
-        #[allow(clippy::missing_panics_doc, reason = "independent of fn input")]
-        let capacity = NonZero::new(*window_size + *block_size - 1)
-            .expect("FilterWeights and BlockSize types should ensure that capacity > 0");
-
-        let buffer = SampleBuffer::new(capacity);
-
-        NoiseBuffer {
-            inner: buffer,
-            window_size,
-            block_size,
-        }
-    }
-
-    pub fn window(&self, start_idx: usize) -> Option<NoiseWindowView<'_, F>> {
-        if start_idx >= *self.block_size {
-            None
-        } else {
-            Some(NoiseWindowView {
-                buffer: self,
-                start_idx,
-            })
-        }
-    }
-
-    pub fn push(&mut self, value: NoiseSample<F>) {
-        self.inner.push(*value);
-    }
-
-    /// Create a noise buffer filled with the values in `arr`.
-    /// Only to be used for setting up variables in unit tests.
-    ///
-    /// The samples in the buffer will be stored in the same order
-    /// as they are in `arr`. This means that `arr` should be ordered from
-    /// most to least recent sample, i.e. `arr[0]` is the most recent sample.
-    #[cfg(test)]
-    #[allow(clippy::missing_panics_doc, reason = "Testing only")]
-    pub fn from_slice(arr: &[F], window_size: WindowSize, block_size: BlockSize) -> Self {
-        assert_eq!(arr.len(), *window_size + *block_size - 1);
-
-        let weights = FilterWeights::new(window_size);
-        let mut buffer = NoiseBuffer::new(&weights, block_size);
-
-        // The underlying buffer implementation pushes new samples to the front and pops
-        // old samples from the back.
-        // We therefore process `arr` in reverse so that the orders of the samples is preserved.
-        for val in arr.iter().rev() {
-            buffer.push(NoiseSample(*val));
-        }
-
-        buffer
-    }
-}
-impl<F: Float> Deref for NoiseBuffer<F> {
-    type Target = SampleBuffer<F>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.inner
-    }
-}
-impl<F: Float> DerefMut for NoiseBuffer<F> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.inner
-    }
-}
+use crate::types::Float;
 
 // NOTE: No serde derivations because Deserialize isn't implemented
-// for &NoiseBuffer. In the public API, this type is only accessible
+// for slices. In the public API, this type is only accessible
 // through a function parameter in `Algorithm`, so this type shouldn't
 // be serialized/deserialized anyway.
 #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -95,7 +12,7 @@ impl<F: Float> DerefMut for NoiseBuffer<F> {
 /// is the window size. In mathematical notation, this can
 /// be represented as $\[x(n), x(n-1), ..., x(n-k)\]$.
 ///
-/// Samples are ordered from from most to least recent,
+/// Samples are ordered from most to least recent,
 /// i.e., [`get(0)`] returns the newest sample, and
 /// the iterator produced by [`iter()`] iterates over
 /// samples from most to least recent.
@@ -103,20 +20,25 @@ impl<F: Float> DerefMut for NoiseBuffer<F> {
 /// [`get(0)`]: #method.get
 /// [`iter()`]: #method.iter
 pub struct NoiseWindowView<'a, F: Float> {
-    buffer: &'a NoiseBuffer<F>,
-    start_idx: usize,
+    /// Contiguous chronological slice `[x(n - k + 1), ..., x(n)]`.
+    samples: &'a [F],
 }
-impl<F: Float> NoiseWindowView<'_, F> {
+
+impl<'a, F: Float> NoiseWindowView<'a, F> {
+    /// Creates a view over a chronological slice `[x(n - k + 1), ..., x(n)]`.
+    #[inline]
+    pub(crate) fn from_chronological(samples: &'a [F]) -> Self {
+        Self { samples }
+    }
+
     /// Returns a sample from the window.
     ///
-    /// Samples are ordered from from most to least recent,
+    /// Samples are ordered from most to least recent,
     /// i.e., `get(0)` returns the newest sample.
+    #[inline]
     pub fn get(&self, index: usize) -> Option<&F> {
-        if index >= *self.buffer.window_size {
-            None
-        } else {
-            self.buffer.get(self.start_idx + index)
-        }
+        let rev_idx = self.samples.len().checked_sub(1)?.checked_sub(index)?;
+        self.samples.get(rev_idx)
     }
 
     #[allow(
@@ -125,8 +47,9 @@ impl<F: Float> NoiseWindowView<'_, F> {
     )]
     /// The size of the window.
     /// This number is equal to the filter's window size.
+    #[inline]
     pub fn len(&self) -> usize {
-        *self.buffer.window_size
+        self.samples.len()
     }
 
     /// Produces an iterator over the samples in the window.
@@ -134,12 +57,9 @@ impl<F: Float> NoiseWindowView<'_, F> {
     /// Samples are returned in reverse-chronological order,
     /// i.e., the first item will be the most recent sample,
     /// and the last will be the least recent.
+    #[inline]
     pub fn iter(&self) -> impl Iterator<Item = F> {
-        self.buffer
-            .iter()
-            .copied()
-            .skip(self.start_idx)
-            .take(*self.buffer.window_size)
+        self.samples.iter().rev().copied()
     }
 }
 
@@ -148,47 +68,24 @@ impl<F: Float> NoiseWindowView<'_, F> {
 mod tests {
     use super::*;
     use crate::test_utils::all_approx_equal;
-    use crate::types::WindowSize;
-
-    #[test]
-    fn noise_buffer_init_to_zero() {
-        let weights = FilterWeights::new(WindowSize::new(3).unwrap());
-
-        let buffer = NoiseBuffer::new(&weights, BlockSize::new(2).unwrap());
-        assert!(all_approx_equal(buffer.iter(), [0.0; 4].iter()));
-    }
 
     #[test]
     fn noise_window_indexing_works() {
-        let window_size = 16;
-        let block_size = 8;
-        let noise = (0..(u32::try_from(window_size + block_size - 1)).unwrap())
-            .map(f64::from)
-            .collect::<Vec<f64>>();
+        let samples = [1.0, 2.0, 3.0, 4.0];
+        let view = NoiseWindowView::from_chronological(&samples);
 
-        let buffer = {
-            let weights = FilterWeights::new(WindowSize::new(window_size).unwrap());
-            let mut buffer = NoiseBuffer::new(&weights, BlockSize::new(block_size).unwrap());
+        assert_eq!(view.len(), 4);
+        assert_eq!(view.get(0), Some(&4.0));
+        assert_eq!(view.get(1), Some(&3.0));
+        assert_eq!(view.get(2), Some(&2.0));
+        assert_eq!(view.get(3), Some(&1.0));
+        assert_eq!(view.get(4), None);
+        assert_eq!(view.get(usize::MAX), None);
 
-            for x in noise {
-                buffer.push(NoiseSample(x));
-            }
-
-            buffer
-        };
-
-        assert_eq!(buffer.window(block_size), None);
-        assert_eq!(buffer.window(block_size + 1), None);
-
-        for window_start in [0, 3, block_size - 1] {
-            let noise_window = buffer.window(window_start).unwrap();
-
-            assert_eq!(noise_window.get(window_size), None);
-            assert_eq!(noise_window.get(window_size + 1), None);
-
-            for i in 0..window_size {
-                assert_eq!(noise_window.get(i), buffer.get(window_start + i));
-            }
-        }
+        let collected: Vec<f64> = view.iter().collect();
+        assert!(all_approx_equal(
+            collected.iter(),
+            [4.0, 3.0, 2.0, 1.0].iter()
+        ));
     }
 }
