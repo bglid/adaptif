@@ -48,9 +48,11 @@ impl<F: Float> Algorithm<F> for Lms<F> {
     /// - $μ$ is the adaptation step size.
     /// - $e(n)$ is the scalar error.
     /// - $\mathbf{x}(n)$ is the reference input vector.
+    #[inline]
     fn update_step(&mut self, weights: &mut [F], error: F, noise_window: NoiseWindowView<F>) {
+        let step = self.step_size * error;
         for (w, x) in weights.iter_mut().zip(noise_window.iter()) {
-            *w += self.step_size * error * x;
+            *w += step * x;
         }
     }
 

@@ -61,6 +61,34 @@ impl<F: Float> Rls<F> {
             kalman_gain: KalmanGain::new(window_size),
         })
     }
+
+    #[inline]
+    fn update_step_with_scratch(
+        &mut self,
+        weights: &mut [F],
+        error: F,
+        noise_window: &NoiseWindowView<F>,
+        x_rev: &mut [F],
+        xt_p: &mut [F],
+    ) {
+        for (dst, x) in x_rev.iter_mut().zip(noise_window.iter()) {
+            *dst = x;
+        }
+
+        self.kalman_gain.update_with_xt_p(
+            &self.inverse_corr_matrix,
+            x_rev,
+            xt_p,
+            self.forgetting_factor,
+        );
+
+        for (w, &k) in weights.iter_mut().zip(self.kalman_gain.iter()) {
+            *w += k * error;
+        }
+
+        self.inverse_corr_matrix
+            .update_from_xt_p(&self.kalman_gain, xt_p, self.forgetting_factor);
+    }
 }
 
 #[allow(clippy::doc_paragraphs_missing_punctuation, reason = "maths")]
@@ -90,19 +118,29 @@ impl<F: Float> Rls<F> {
 /// - $\delta$ is  a positive initialization scalar.
 /// - $\mathbf{I}$ is the identity matrix.
 impl<F: Float> Algorithm<F> for Rls<F> {
+    #[inline]
     fn update_step(&mut self, weights: &mut [F], error: F, noise_window: NoiseWindowView<F>) {
-        self.kalman_gain.update(
-            &self.inverse_corr_matrix,
-            &noise_window,
-            self.forgetting_factor,
-        );
+        const SMALL_STACK: usize = 16;
+        const LARGE_STACK: usize = 64;
 
-        for (w, k) in weights.iter_mut().zip(self.kalman_gain.iter().copied()) {
-            *w += k * error;
+        let m = *self.window_size;
+        if m <= SMALL_STACK {
+            let mut x_buf = [F::zero(); SMALL_STACK];
+            let mut xt_p_buf = [F::zero(); SMALL_STACK];
+            if let (Some(x_rev), Some(xt_p)) = (x_buf.get_mut(..m), xt_p_buf.get_mut(..m)) {
+                self.update_step_with_scratch(weights, error, &noise_window, x_rev, xt_p);
+            }
+        } else if m <= LARGE_STACK {
+            let mut x_buf = [F::zero(); LARGE_STACK];
+            let mut xt_p_buf = [F::zero(); LARGE_STACK];
+            if let (Some(x_rev), Some(xt_p)) = (x_buf.get_mut(..m), xt_p_buf.get_mut(..m)) {
+                self.update_step_with_scratch(weights, error, &noise_window, x_rev, xt_p);
+            }
+        } else {
+            let mut x_rev = vec![F::zero(); m];
+            let mut xt_p = vec![F::zero(); m];
+            self.update_step_with_scratch(weights, error, &noise_window, &mut x_rev, &mut xt_p);
         }
-
-        self.inverse_corr_matrix
-            .update(&self.kalman_gain, &noise_window, self.forgetting_factor);
     }
 
     fn window_size(&self) -> WindowSize {
@@ -123,44 +161,52 @@ impl<F: Float> KalmanGain<F> {
         }
     }
 
-    /// Updates the Kalman gain vector used in the RLS weight update.
-    ///
-    /// Kalman gain vector update calculated as:
-    ///
-    /// $`k_n` = \frac{P_{n-1} `x_n`}
-    /// {\lambda + `x_n^T` P_{n-1} `x_n`}$.
-    ///
-    /// Existing Kalman gain buffer gets reused to store the numerator
-    /// value in update calculation to avoid reallocating a new vector.
+    /// Updates the Kalman gain vector and accumulates `xt_p = x^T P` in a single
+    /// contiguous row-major pass over `inverse_corr_matrix`.
+    #[inline]
+    fn update_with_xt_p(
+        &mut self,
+        inverse_corr_matrix: &InverseCorrMatrix<F>,
+        x_rev: &[F],
+        xt_p: &mut [F],
+        lambda: F,
+    ) {
+        let m = x_rev.len();
+        for ((k_i, &x_r), row) in self
+            .iter_mut()
+            .zip(x_rev.iter())
+            .zip(inverse_corr_matrix.chunks_exact(m))
+        {
+            let mut acc = F::zero();
+            for ((&p_rc, &x_c), xt_p_c) in row.iter().zip(x_rev.iter()).zip(xt_p.iter_mut()) {
+                acc += p_rc * x_c;
+                *xt_p_c += x_r * p_rc;
+            }
+            *k_i = acc;
+        }
+
+        let denominator = lambda
+            + x_rev
+                .iter()
+                .zip(self.iter())
+                .map(|(&noise, &num)| noise * num)
+                .sum::<F>();
+
+        for k_i in self.iter_mut() {
+            *k_i /= denominator;
+        }
+    }
+
+    #[cfg(test)]
     fn update(
         &mut self,
         inverse_corr_matrix: &InverseCorrMatrix<F>,
         noise_ref: &NoiseWindowView<F>,
         lambda: F,
     ) {
-        // reusing kalman buffer for getting numerator to avoid clone of numerator
-        for (k_i, row) in self
-            .iter_mut()
-            .zip(inverse_corr_matrix.chunks_exact(noise_ref.len()))
-        {
-            *k_i = row
-                .iter()
-                .copied()
-                .zip(noise_ref.iter())
-                .map(|(px, x)| px * x)
-                .sum::<F>();
-        }
-
-        let denominator = lambda
-            + noise_ref
-                .iter()
-                .zip(self.iter().copied())
-                .map(|(noise, num)| noise * num)
-                .sum::<F>();
-
-        for k_i in self.iter_mut() {
-            *k_i /= denominator;
-        }
+        let x_rev: Vec<F> = noise_ref.iter().collect();
+        let mut xt_p = vec![F::zero(); x_rev.len()];
+        self.update_with_xt_p(inverse_corr_matrix, &x_rev, &mut xt_p, lambda);
     }
 }
 impl<F: Float> Deref for KalmanGain<F> {
@@ -199,37 +245,32 @@ impl<F: Float> InverseCorrMatrix<F> {
         InverseCorrMatrix { inner: p }
     }
 
-    /// Updates the inverse correlation matrix used in the RLS weight update.
-    /// Utilizes current Kalman gain `k_n`.
+    /// Updates the inverse correlation matrix row-major in place using precomputed `xt_p = x^T P`.
     ///
     /// Inverse correlation matrix update calculated as:
     ///
     /// $`P_n` = \frac{1}{\lambda}
     /// \left(P_{n-1} - `k_n` `x_n^T` P_{n-1}\right)$.
-    ///
-    /// The matrix is stored as a flat buffer and updated in place.
-    fn update(&mut self, kalman_gain: &KalmanGain<F>, noise_ref: &NoiseWindowView<F>, lambda: F) {
-        // We calculate [x^T P] by computing the dot product of
-        // noise_ref (x) with each column in inverse_corr_matrix (P),
-        // then update the values for that column in place.
-        for col in 0..noise_ref.len() {
-            // Get the j-th column in P and take its dot product with x.
-            let p_col = self.iter().copied().skip(col).step_by(noise_ref.len());
-            let xt_p_col = noise_ref.iter().zip(p_col).map(|(x, p)| x * p).sum::<F>();
-
-            // Update the values in that column in place
-            for (row, k_i) in kalman_gain.iter().copied().enumerate() {
-                // index is into a flat buffer, so row * n gives us the start of each row
-                let index = row * noise_ref.len() + col;
-
-                // matrix is allocated as M x M elements, so index is valid
-                // since kalman gain and noise_ref.len() have length M.
-                let p_i = self
-                    .get_mut(index)
-                    .expect("Inverse corr matrix dimensions must match the reference window size");
-                *p_i = (*p_i - k_i * xt_p_col) / lambda;
+    #[inline]
+    fn update_from_xt_p(&mut self, kalman_gain: &KalmanGain<F>, xt_p: &[F], lambda: F) {
+        let m = xt_p.len();
+        for (row, &k_r) in self.chunks_exact_mut(m).zip(kalman_gain.iter()) {
+            for (p_rc, &xt_p_c) in row.iter_mut().zip(xt_p.iter()) {
+                *p_rc = (*p_rc - k_r * xt_p_c) / lambda;
             }
         }
+    }
+
+    #[cfg(test)]
+    fn update(&mut self, kalman_gain: &KalmanGain<F>, noise_ref: &NoiseWindowView<F>, lambda: F) {
+        let m = noise_ref.len();
+        let mut xt_p = vec![F::zero(); m];
+        for (x_r, row) in noise_ref.iter().zip(self.chunks_exact(m)) {
+            for (&p_rc, xt_p_c) in row.iter().zip(xt_p.iter_mut()) {
+                *xt_p_c += x_r * p_rc;
+            }
+        }
+        self.update_from_xt_p(kalman_gain, &xt_p, lambda);
     }
 }
 impl<F: Float> Deref for InverseCorrMatrix<F> {

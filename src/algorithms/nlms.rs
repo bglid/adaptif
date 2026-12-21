@@ -65,12 +65,13 @@ impl<F: Float> Algorithm<F> for Nlms<F> {
     /// - $\mathbf{x}(n)$ is the reference input vector.
     /// - $\epsilon$ is the normalization regularization term that prevents division by 0.
     /// - $\|\|\mathbf{x}(n)\|\|^2$ is the squared Euclidean norm of the input vector.
+    #[inline]
     fn update_step(&mut self, weights: &mut [F], error: F, noise_window: NoiseWindowView<F>) {
         let norm_squared = noise_window.iter().map(|x| x * x).sum();
-        let step_size_normalized = self.step_size / (self.eps + norm_squared);
+        let step = (self.step_size / (self.eps + norm_squared)) * error;
 
         for (w, x) in weights.iter_mut().zip(noise_window.iter()) {
-            *w += step_size_normalized * error * x;
+            *w += step * x;
         }
     }
 
